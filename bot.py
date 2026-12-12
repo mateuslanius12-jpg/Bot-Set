@@ -1,4 +1,4 @@
-"""Bot de editais / alistamento policial – discord.py 2.4+
+"""Bot de editais, setagem e alistamento (polícia, UPA e facções) – discord.py 2.4+
 
 Visitante -> registra-se (Civil) -> candidata-se a um edital -> avaliador aceita/recusa
 -> candidato confirma presença ou justifica falta (até 24h antes) -> avaliador aprova/reprova.
@@ -23,8 +23,6 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 if not TOKEN:
     raise SystemExit("Defina a variável DISCORD_TOKEN.")
-# Além do dono do servidor, estes IDs também podem usar /configurar (separe por vírgula).
-OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 
 # ───────────── CONFIGURAÇÕES AJUSTÁVEIS ─────────────
 TZ = ZoneInfo("America/Sao_Paulo")
@@ -39,11 +37,12 @@ CORPS = {
     "prf": ("Polícia Rodoviária Federal", "🛣️"),
     "gcm": ("GC Metropolitana", "🛡️"),
     "pf": ("Polícia Federal", "🚨"),
-    "cavpm": ("Cavalaria da PM", "🐎"),
+    "cavpm": ("Comando de Aviação da PM (CAVPM)", "🚁"),
     "baep": ("BAEP", "🚔"),
     "rota": ("ROTA", "💀"),
     "tor": ("TOR", "🚓"),
     "eb": ("Exército Brasileiro", "🪖"),
+    "upa": ("UPA", "🏥"),
 }
 
 FIELDS = {
@@ -51,7 +50,8 @@ FIELDS = {
     "cargo_civil": ("role", "Cargo Civil (após registrar)"),
     "cargo_cidadao": ("role", "Cargo Cidadão (ao reprovar / perder a vaga)"),
     "canal_registro": ("channel", "Canal do painel de registro"),
-    "cargo_maximo": ("role", "Cargo máximo (usa /painel e /limpar)"),
+    "canal_logs": ("channel", "Canal de logs das setagens"),
+    "cargo_maximo": ("role", "Cargo máximo / líder (usa /painel, /limpar e /setagem)"),
     "cargo_avaliador": ("role", "Cargo Avaliador"),
     "cargo_candidato": ("role", "Cargo Candidato"),
     "cargo_aprovado": ("role", "Cargo de aprovado (entra na corporação)"),
@@ -59,7 +59,8 @@ FIELDS = {
     "canal_candidaturas": ("channel", "Canal de candidaturas (avaliadores)"),
     "canal_resultados": ("channel", "Canal de resultados"),
 }
-GERAL_F = ["cargo_visitante", "cargo_civil", "cargo_cidadao", "canal_registro"]
+GERAL_F = ["cargo_visitante", "cargo_civil", "cargo_cidadao", "canal_registro", "canal_logs"]
+FACCAO_F = ["cargo_maximo"]
 CORP_F = ["cargo_maximo", "cargo_avaliador", "cargo_candidato", "cargo_aprovado",
           "canal_edital", "canal_candidaturas", "canal_resultados"]
 
@@ -82,19 +83,39 @@ def nm(c):
     return CORPS[c][0]
 
 
-# ───────────── ARMAZENAMENTO (dentro do próprio Discord) ─────────────
+# ───────────── ARMAZENAMENTO (cada servidor guarda os próprios dados nele mesmo) ─────────────
+# Em cada servidor o bot mantém um arquivo JSON num canal privado (#bot-dados).
 STORE_CHANNEL_NAME = "bot-dados"
-STATE = {"config": {}, "users": {}, "editais": {}, "apps": {}, "counters": {},
-         "seq": {"apps": 0, "editais": 0}}
+STATE = {"config": {}, "users": {}, "editais": {}, "apps": {}, "counters": {}, "orgs": {}, "cargos": {}, "seq": {}}
+PREFIXED = ("config", "users", "counters", "orgs", "cargos")   # chaves no formato "guild_id:..."
 state_ready = asyncio.Event()
-_dirty = False
-_store_channel = None
-_store_msg_id = None
+STORES = {}      # guild_id -> {"ch": canal, "msg": id da mensagem, "ok": bool}
+_dirty = set()   # servidores com mudanças a salvar
 
 
-def save():
-    global _dirty
-    _dirty = True
+def save(gid):
+    _dirty.add(gid)
+
+
+def slice_of(gid):
+    p = f"{gid}:"
+    d = {k: {kk: vv for kk, vv in STATE[k].items() if kk.startswith(p)} for k in PREFIXED}
+    d["editais"] = {k: v for k, v in STATE["editais"].items() if v["guild_id"] == gid}
+    d["apps"] = {k: v for k, v in STATE["apps"].items() if v["guild_id"] == gid}
+    d["seq"] = dict(STATE["seq"])
+    return d
+
+
+def merge_slice(d):
+    for k in (*PREFIXED, "editais", "apps"):
+        STATE[k].update(d.get(k, {}))
+    for k, v in d.get("seq", {}).items():
+        STATE["seq"][k] = max(STATE["seq"].get(k, 0), v)
+
+
+def next_seq(name):
+    STATE["seq"][name] = STATE["seq"].get(name, 0) + 1
+    return STATE["seq"][name]
 
 
 def cfg(gid, key):
@@ -104,7 +125,7 @@ def cfg(gid, key):
 
 def set_cfg(gid, key, val):
     STATE["config"][f"{gid}:{key}"] = int(val)
-    save()
+    save(gid)
 
 
 def get_app(aid):
@@ -112,15 +133,15 @@ def get_app(aid):
 
 
 def set_app(aid, **kw):
-    STATE["apps"][str(aid)].update(kw)
-    save()
+    a = STATE["apps"][str(aid)]
+    a.update(kw)
+    save(a["guild_id"])
 
 
 def new_app(**kw):
-    STATE["seq"]["apps"] += 1
-    aid = STATE["seq"]["apps"]
+    aid = next_seq("apps")
     STATE["apps"][str(aid)] = {"id": aid, **kw}
-    save()
+    save(kw["guild_id"])
     return aid
 
 
@@ -141,7 +162,7 @@ def get_user(gid, uid):
 
 def upsert_user(gid, uid, **kw):
     STATE["users"].setdefault(f"{gid}:{uid}", {"nome": None, "game_id": None, "blocked_until": 0}).update(kw)
-    save()
+    save(gid)
 
 
 def blocked_until(gid, uid):
@@ -162,19 +183,19 @@ def get_edital(eid):
 
 
 def set_edital(eid, **kw):
-    STATE["editais"][str(eid)].update(kw)
-    save()
+    e = STATE["editais"][str(eid)]
+    e.update(kw)
+    save(e["guild_id"])
 
 
 def new_edital(gid, corp, vagas, ano):
     ck = f"{gid}:{corp}:{ano}"
     STATE["counters"][ck] = STATE["counters"].get(ck, 0) + 1
-    STATE["seq"]["editais"] += 1
-    eid = STATE["seq"]["editais"]
+    eid = next_seq("editais")
     STATE["editais"][str(eid)] = {"id": eid, "guild_id": gid, "corp": corp, "numero": STATE["counters"][ck],
                                   "ano": ano, "vagas": vagas, "status": "aberto", "panel_ch": None,
                                   "panel_msg_id": None, "res_msg_id": None, "created_ts": int(time.time())}
-    save()
+    save(gid)
     return eid
 
 
@@ -183,74 +204,102 @@ def drop_edital(eid):
     if e:
         ck = f"{e['guild_id']}:{e['corp']}:{e['ano']}"
         STATE["counters"][ck] = max(0, STATE["counters"].get(ck, 1) - 1)
-        save()
+        save(e["guild_id"])
 
 
 def reset_counter(gid, corp, ano):
     STATE["counters"][f"{gid}:{corp}:{ano}"] = 0
-    save()
+    save(gid)
 
 
 def ed_title(e):
     return f"Edital {e['numero']:03d}-{e['ano']}"
 
 
-async def load_state():
-    """Acha (ou cria) o canal privado de dados e carrega o JSON salvo."""
-    global _store_channel, _store_msg_id
-    wanted = os.getenv("GUILD_ID")
-    guilds = [g for g in client.guilds if not wanted or str(g.id) == wanted]
-    ch = None
-    for g in guilds:
-        ch = discord.utils.get(g.text_channels, name=STORE_CHANNEL_NAME)
-        if ch:
-            break
-    if not ch and guilds:
-        g = guilds[0]
+# ── organizações (corporações, UPA e facções) de cada servidor
+def guild_orgs(gid):
+    d = {k: (n, em, "upa" if k == "upa" else "policial") for k, (n, em) in CORPS.items()}
+    p = f"{gid}:"
+    for k, o in STATE["orgs"].items():
+        if k.startswith(p):
+            d[k[len(p):]] = (o["nome"], "🏴", "faccao")
+    return d
+
+
+def org_info(gid, key):
+    return guild_orgs(gid).get(key)
+
+
+def org_active(gid, key):
+    """Facções sempre aparecem; corporações só depois de terem alguma configuração."""
+    if key not in CORPS:
+        return True
+    p = f"{gid}:{key}:"
+    return any(k.startswith(p) for k in STATE["config"]) or f"{gid}:{key}" in STATE["cargos"]
+
+
+def make_nick(tipo, sigla, nome, pid):
+    """Facção: 'nome | id'. Corporação/UPA: '[ SIGLA | nome | id ]'. Máximo de 32 caracteres."""
+    if tipo == "faccao":
+        def base(n):
+            return f"{n} | {pid}"
+    else:
+        def base(n):
+            return f"[ {sigla or '?'} | {n} | {pid} ]"
+    nick = base(nome)
+    if len(nick) > 32:
+        nick = base(nome[:max(1, len(nome) - (len(nick) - 32))])
+    return nick[:32]
+
+
+async def load_guild(g):
+    """Acha (ou cria) o canal privado de dados do servidor e carrega o JSON salvo."""
+    ch = discord.utils.get(g.text_channels, name=STORE_CHANNEL_NAME)
+    if not ch:
         try:
             ch = await g.create_text_channel(
-                STORE_CHANNEL_NAME, topic="Dados do bot de editais. NÃO apague este canal.",
+                STORE_CHANNEL_NAME, topic="Dados do bot. NÃO apague este canal.",
                 overwrites={g.default_role: discord.PermissionOverwrite(view_channel=False),
                             g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
                                                               attach_files=True, read_message_history=True)})
-        except discord.Forbidden:
-            print(f"⚠️ Sem permissão para criar #{STORE_CHANNEL_NAME}. Crie o canal (privado) manualmente.")
-    _store_channel = ch
-    if ch:
-        try:
-            async for m in ch.history(limit=50):
-                if m.author.id == client.user.id and m.attachments and m.attachments[0].filename == "dados.json":
-                    _store_msg_id = m.id
-                    data = json.loads(await m.attachments[0].read())
-                    for k in STATE:
-                        STATE[k] = data.get(k, STATE[k])
-                    print("Dados carregados do Discord.")
-                    break
-        except discord.HTTPException as ex:
-            print("Erro ao ler dados:", ex)
-    state_ready.set()
+        except discord.HTTPException:
+            print(f"⚠️ [{g.name}] Sem permissão para criar #{STORE_CHANNEL_NAME}: os dados não serão salvos.")
+            return
+    st = {"ch": ch, "msg": None, "ok": False}
+    STORES[g.id] = st
+    try:
+        async for m in ch.history(limit=50):
+            if m.author.id == client.user.id and m.attachments and m.attachments[0].filename == "dados.json":
+                st["msg"] = m.id
+                merge_slice(json.loads(await m.attachments[0].read()))
+                break
+        st["ok"] = True
+        print(f"[{g.name}] dados carregados.")
+    except (discord.HTTPException, ValueError) as ex:
+        print(f"⚠️ [{g.name}] Erro ao ler dados (não vou sobrescrever):", ex)
 
 
 async def flush():
-    global _dirty, _store_msg_id
-    if not _dirty or not _store_channel:
-        return
-    _dirty = False
-    data = json.dumps(STATE, ensure_ascii=False).encode("utf-8")
-    try:
-        if _store_msg_id:
-            try:
-                await _store_channel.get_partial_message(_store_msg_id).edit(
-                    attachments=[discord.File(io.BytesIO(data), filename="dados.json")])
-                return
-            except discord.NotFound:
-                pass
-        msg = await _store_channel.send(content="💾 Dados do bot (não apague esta mensagem)",
-                                        file=discord.File(io.BytesIO(data), filename="dados.json"))
-        _store_msg_id = msg.id
-    except discord.HTTPException as ex:
-        _dirty = True
-        print("Erro ao salvar dados:", ex)
+    for gid in list(_dirty):
+        _dirty.discard(gid)
+        st = STORES.get(gid)
+        if not st or not st["ok"]:
+            continue
+        data = json.dumps(slice_of(gid), ensure_ascii=False).encode("utf-8")
+        try:
+            if st["msg"]:
+                try:
+                    await st["ch"].get_partial_message(st["msg"]).edit(
+                        attachments=[discord.File(io.BytesIO(data), filename="dados.json")])
+                    continue
+                except discord.NotFound:
+                    pass
+            msg = await st["ch"].send(content="💾 Dados do bot (não apague esta mensagem)",
+                                      file=discord.File(io.BytesIO(data), filename="dados.json"))
+            st["msg"] = msg.id
+        except discord.HTTPException as ex:
+            _dirty.add(gid)
+            print("Erro ao salvar dados:", ex)
 
 
 @tasks.loop(seconds=5)
@@ -281,7 +330,12 @@ class Bot(discord.Client):
         print(f"Online como {self.user}")
         if not state_ready.is_set() and not getattr(self, "_loading", False):
             self._loading = True
-            await load_state()
+            for g in self.guilds:
+                await load_guild(g)
+            state_ready.set()
+
+    async def on_guild_join(self, g):
+        await load_guild(g)
 
     async def close(self):
         await flush()
@@ -307,7 +361,7 @@ def has_role(member, key):
 
 
 def is_owner(member):
-    return member.id == member.guild.owner_id or member.id in OWNER_IDS
+    return member.id == member.guild.owner_id
 
 
 def can_manage(member, corp):
@@ -912,11 +966,23 @@ def ckey(scope, field):
 
 
 def fields_of(scope):
-    return GERAL_F if scope == "geral" else CORP_F
+    if scope == "geral":
+        return GERAL_F
+    return CORP_F if scope in CORPS else FACCAO_F
 
 
-def scope_name(scope):
-    return "⚙️ Geral (Visitante / Civil / Registro)" if scope == "geral" else f"{CORPS[scope][1]} {nm(scope)}"
+def scope_name(g, scope):
+    if scope == "geral":
+        return "⚙️ Geral (Visitante / Civil / Registro / Logs)"
+    n, em, _ = org_info(g.id, scope)
+    return f"{em} {n}"
+
+
+def scope_ok(g, scope):
+    ok = all(cfg(g.id, ckey(scope, f)) for f in fields_of(scope))
+    if scope != "geral":
+        ok = ok and bool(STATE["cargos"].get(f"{g.id}:{scope}"))
+    return ok
 
 
 def missing_cfg(g, scope):
@@ -929,36 +995,65 @@ def missing_cfg(g, scope):
 
 
 def main_embed(g):
-    lines = []
-    for s in ["geral", *CORPS]:
-        ok = all(cfg(g.id, ckey(s, f)) for f in fields_of(s))
-        lines.append(f"{'✅' if ok else '⚠️'} {scope_name(s)}")
-    e = discord.Embed(title="⚙️ Configuração do sistema de editais", color=0x2B2D31,
-                      description="Escolha abaixo o que quer configurar.")
-    e.add_field(name="Status", value="\n".join(lines))
+    lines = [f"{'✅' if scope_ok(g, s) else '⚠️'} {scope_name(g, s)}" for s in ["geral", *guild_orgs(g.id)]]
+    e = discord.Embed(title="⚙️ Configuração do servidor", color=0x2B2D31,
+                      description="Escolha abaixo o que quer configurar. Em cada corporação, UPA ou facção "
+                                  "você define os cargos e, em **Cargos da setagem**, o cargo + a sigla do apelido.")
+    e.add_field(name="Status", value="\n".join(lines)[:1024])
+    if g.id not in STORES or not STORES[g.id]["ok"]:
+        e.set_footer(text=f"⚠️ Não consegui criar/ler o canal #{STORE_CHANNEL_NAME}: nada será salvo. "
+                          "Dê ao bot a permissão Gerenciar Canais.")
     return e
 
 
 def scope_embed(g, scope):
-    e = discord.Embed(title=f"Configurando: {scope_name(scope)}", color=0x2B2D31,
+    e = discord.Embed(title=f"Configurando: {scope_name(g, scope)}", color=0x2B2D31,
                       description="Escolha o campo no menu, depois selecione o cargo/canal.")
     for f in fields_of(scope):
         kind, label = FIELDS[f]
         e.add_field(name=label, value=fmt(kind, cfg(g.id, ckey(scope, f))), inline=False)
+    if scope != "geral":
+        e.add_field(name="Cargos da setagem", value=f"{len(STATE['cargos'].get(f'{g.id}:{scope}', []))} configurado(s)",
+                    inline=False)
     return e
 
 
+def cargos_embed(g, scope):
+    cs = STATE["cargos"].get(f"{g.id}:{scope}", [])
+    tipo = org_info(g.id, scope)[2]
+    fmt_txt = "`nome | id`" if tipo == "faccao" else "`[ SIGLA | nome | id ]`"
+    lines = [f"<@&{c['role_id']}> — `{c['sigla'] or '-'}`" for c in cs] or ["_Nenhum cargo ainda._"]
+    return discord.Embed(title=f"Cargos da setagem — {scope_name(g, scope)}", color=0x2B2D31,
+                         description=f"Apelido gerado: {fmt_txt}\n\n" + "\n".join(lines))
+
+
+class NovaFaccaoModal(discord.ui.Modal, title="Adicionar facção"):
+    nome = discord.ui.TextInput(label="Nome da facção", max_length=40)
+
+    async def on_submit(self, i: discord.Interaction):
+        g = i.guild
+        if sum(1 for k in STATE["orgs"] if k.startswith(f"{g.id}:")) >= 10:
+            return await i.response.send_message("Limite de 10 facções por servidor.", ephemeral=True)
+        key = f"fac{next_seq('orgs')}"
+        STATE["orgs"][f"{g.id}:{key}"] = {"nome": self.nome.value.strip()}
+        save(g.id)
+        await i.response.edit_message(embed=scope_embed(g, key), view=CfgView(key))
+
+
 class ConfigMainView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, g):
         super().__init__(timeout=600)
-        opts = [discord.SelectOption(label="Geral (Visitante / Civil / Registro)", value="geral", emoji="⚙️")]
-        opts += [discord.SelectOption(label=v[0][:100], value=k, emoji=v[1]) for k, v in CORPS.items()]
-        sel = discord.ui.Select(placeholder="O que deseja configurar?", options=opts)
+        opts = [discord.SelectOption(label="Geral (Visitante / Civil / Registro / Logs)", value="geral", emoji="⚙️")]
+        opts += [discord.SelectOption(label=n[:100], value=k, emoji=em) for k, (n, em, _) in guild_orgs(g.id).items()]
+        opts.append(discord.SelectOption(label="Adicionar facção", value="__nova__", emoji="➕"))
+        sel = discord.ui.Select(placeholder="O que deseja configurar?", options=opts[:25])
         sel.callback = self.pick
         self.add_item(sel)
 
     async def pick(self, i: discord.Interaction):
         scope = i.data["values"][0]
+        if scope == "__nova__":
+            return await i.response.send_modal(NovaFaccaoModal())
         await i.response.edit_message(embed=scope_embed(i.guild, scope), view=CfgView(scope))
 
 
@@ -966,10 +1061,11 @@ class CfgView(discord.ui.View):
     def __init__(self, scope, field=None):
         super().__init__(timeout=600)
         self.scope, self.field, self.value_item = scope, field, None
-        sel = discord.ui.Select(
-            placeholder="Campo para configurar...", row=0,
-            options=[discord.SelectOption(label=FIELDS[f][1][:100], value=f, default=(f == field))
-                     for f in fields_of(scope)])
+        opts = [discord.SelectOption(label=FIELDS[f][1][:100], value=f, default=(f == field))
+                for f in fields_of(scope)]
+        if scope != "geral":
+            opts.append(discord.SelectOption(label="Cargos da setagem (cargo + sigla)", value="cargos", emoji="🎖️"))
+        sel = discord.ui.Select(placeholder="Campo para configurar...", row=0, options=opts)
         sel.callback = self.on_field
         self.add_item(sel)
         if field:
@@ -983,25 +1079,102 @@ class CfgView(discord.ui.View):
         back = discord.ui.Button(label="Voltar", style=discord.ButtonStyle.secondary, emoji="⬅️", row=2)
         back.callback = self.on_back
         self.add_item(back)
+        if scope != "geral" and scope not in CORPS:
+            rm = discord.ui.Button(label="Excluir facção", style=discord.ButtonStyle.danger, emoji="🗑️", row=2)
+            rm.callback = self.on_delete
+            self.add_item(rm)
 
     async def on_field(self, i: discord.Interaction):
-        await i.response.edit_message(embed=scope_embed(i.guild, self.scope),
-                                      view=CfgView(self.scope, i.data["values"][0]))
+        val = i.data["values"][0]
+        if val == "cargos":
+            return await i.response.edit_message(embed=cargos_embed(i.guild, self.scope),
+                                                 view=CargosView(i.guild, self.scope))
+        await i.response.edit_message(embed=scope_embed(i.guild, self.scope), view=CfgView(self.scope, val))
 
     async def on_value(self, i: discord.Interaction):
         set_cfg(i.guild.id, ckey(self.scope, self.field), self.value_item.values[0].id)
         await i.response.edit_message(embed=scope_embed(i.guild, self.scope), view=CfgView(self.scope, self.field))
 
     async def on_back(self, i: discord.Interaction):
-        await i.response.edit_message(embed=main_embed(i.guild), view=ConfigMainView())
+        await i.response.edit_message(embed=main_embed(i.guild), view=ConfigMainView(i.guild))
+
+    async def on_delete(self, i: discord.Interaction):
+        g, p = i.guild, f"{i.guild.id}:{self.scope}"
+        STATE["orgs"].pop(p, None)
+        STATE["cargos"].pop(p, None)
+        for k in [k for k in STATE["config"] if k.startswith(p + ":")]:
+            STATE["config"].pop(k)
+        save(g.id)
+        await i.response.edit_message(embed=main_embed(g), view=ConfigMainView(g))
 
 
-@client.tree.command(name="configurar", description="Configurar cargos e canais (somente o dono)")
+class SiglaModal(discord.ui.Modal, title="Sigla do cargo"):
+    def __init__(self, scope, role_id, obrigatoria):
+        super().__init__()
+        self.scope, self.role_id = scope, role_id
+        self.sigla = discord.ui.TextInput(label="Sigla no apelido (ex.: CMD, CB, SD)", max_length=12,
+                                          required=obrigatoria)
+        self.add_item(self.sigla)
+
+    async def on_submit(self, i: discord.Interaction):
+        g = i.guild
+        lst = STATE["cargos"].setdefault(f"{g.id}:{self.scope}", [])
+        sigla = (self.sigla.value or "").strip().upper()
+        for c in lst:
+            if c["role_id"] == self.role_id:
+                c["sigla"] = sigla
+                break
+        else:
+            if len(lst) >= 25:
+                return await i.response.send_message("Limite de 25 cargos por organização.", ephemeral=True)
+            lst.append({"role_id": self.role_id, "sigla": sigla})
+        save(g.id)
+        await i.response.edit_message(embed=cargos_embed(g, self.scope), view=CargosView(g, self.scope))
+
+
+class CargosView(discord.ui.View):
+    def __init__(self, g, scope):
+        super().__init__(timeout=600)
+        self.scope = scope
+        add = discord.ui.RoleSelect(placeholder="Adicionar / atualizar cargo (selecione o cargo)", row=0)
+        add.callback = self.on_add
+        self.add_item(add)
+        self.add_sel = add
+        cs = STATE["cargos"].get(f"{g.id}:{scope}", [])
+        if cs:
+            opts = []
+            for c in cs[:25]:
+                r = g.get_role(c["role_id"])
+                opts.append(discord.SelectOption(label=f"{r.name if r else 'cargo apagado'} [{c['sigla'] or '-'}]"[:100],
+                                                 value=str(c["role_id"])))
+            rem = discord.ui.Select(placeholder="Remover cargo", options=opts, row=1)
+            rem.callback = self.on_remove
+            self.add_item(rem)
+        back = discord.ui.Button(label="Voltar", style=discord.ButtonStyle.secondary, emoji="⬅️", row=2)
+        back.callback = self.on_back
+        self.add_item(back)
+
+    async def on_add(self, i: discord.Interaction):
+        tipo = org_info(i.guild.id, self.scope)[2]
+        await i.response.send_modal(SiglaModal(self.scope, self.add_sel.values[0].id, tipo != "faccao"))
+
+    async def on_remove(self, i: discord.Interaction):
+        rid = int(i.data["values"][0])
+        k = f"{i.guild.id}:{self.scope}"
+        STATE["cargos"][k] = [c for c in STATE["cargos"].get(k, []) if c["role_id"] != rid]
+        save(i.guild.id)
+        await i.response.edit_message(embed=cargos_embed(i.guild, self.scope), view=CargosView(i.guild, self.scope))
+
+    async def on_back(self, i: discord.Interaction):
+        await i.response.edit_message(embed=scope_embed(i.guild, self.scope), view=CfgView(self.scope))
+
+
+@client.tree.command(name="configurar", description="Configurar cargos, canais, facções e setagens (só o dono)")
 @app_commands.guild_only()
 async def configurar(i: discord.Interaction):
     if not is_owner(i.user):
         return await i.response.send_message("Apenas o dono do servidor pode usar este comando.", ephemeral=True)
-    await i.response.send_message(embed=main_embed(i.guild), view=ConfigMainView(), ephemeral=True)
+    await i.response.send_message(embed=main_embed(i.guild), view=ConfigMainView(i.guild), ephemeral=True)
 
 
 # ───────────── /painel (publicar edital / registro) ─────────────
@@ -1021,7 +1194,7 @@ class PainelView(discord.ui.View):
     def __init__(self, member):
         super().__init__(timeout=600)
         opts = [discord.SelectOption(label=n[:100], value=k, emoji=em)
-                for k, (n, em) in CORPS.items() if can_manage(member, k)]
+                for k, (n, em) in CORPS.items() if can_manage(member, k) and org_active(member.guild.id, k)]
         if is_owner(member):
             opts.append(discord.SelectOption(label="Registrar-se (painel de registro)", value="registro", emoji="📝"))
         sel = discord.ui.Select(placeholder="Escolha o painel que deseja publicar...", options=opts[:25])
@@ -1109,6 +1282,169 @@ async def limpar(i: discord.Interaction, corporacao: app_commands.Choice[str]):
     reset_counter(i.guild.id, corp, ano)
     await i.response.send_message(f"🧹 Numeração de **{nm(corp)}** zerada. O próximo será "
                                   f"**Edital 001-{ano}**.", ephemeral=True)
+
+
+# ───────────── /setagem ─────────────
+def setable_orgs(member):
+    g = member.guild
+    return [k for k in guild_orgs(g.id) if org_active(g.id, k) and can_manage(member, k)]
+
+
+def setagem_embed(g, org, cargo_idx=None, member_id=None):
+    n, em, tipo = org_info(g.id, org)
+    cs = STATE["cargos"].get(f"{g.id}:{org}", [])
+    e = discord.Embed(title=f"{em} Setagem — {n}", color=0x3498DB)
+    if not cs:
+        e.description = "Nenhum cargo configurado. Peça ao dono: **/configurar → Cargos da setagem**."
+        return e
+    e.description = "Escolha o **cargo** e o **membro**, depois clique em **Continuar**."
+    e.add_field(name="Formato do apelido", value="`nome | id`" if tipo == "faccao" else "`[ SIGLA | nome | id ]`")
+    if cargo_idx is not None and cargo_idx < len(cs):
+        c = cs[cargo_idx]
+        e.add_field(name="Cargo", value=f"<@&{c['role_id']}>" + (f" · `{c['sigla']}`" if c["sigla"] else ""))
+    e.add_field(name="Membro", value=f"<@{member_id}>" if member_id else "—")
+    return e
+
+
+class SetagemOrgView(discord.ui.View):
+    def __init__(self, g, orgs):
+        super().__init__(timeout=600)
+        info = guild_orgs(g.id)
+        opts = [discord.SelectOption(label=info[k][0][:100], value=k, emoji=info[k][1]) for k in orgs[:25]]
+        sel = discord.ui.Select(placeholder="Escolha a corporação, UPA ou facção...", options=opts)
+        sel.callback = self.pick
+        self.add_item(sel)
+
+    async def pick(self, i: discord.Interaction):
+        org = i.data["values"][0]
+        if not can_manage(i.user, org):
+            return await i.response.send_message("Sem permissão para esta organização.", ephemeral=True)
+        await i.response.edit_message(embed=setagem_embed(i.guild, org), view=SetagemView(i.guild, org))
+
+
+class SetagemView(discord.ui.View):
+    def __init__(self, g, org, cargo_idx=None, member_id=None):
+        super().__init__(timeout=600)
+        self.org, self.cargo_idx, self.member_id = org, cargo_idx, member_id
+        cs = STATE["cargos"].get(f"{g.id}:{org}", [])
+        if cs:
+            opts = []
+            for idx, c in enumerate(cs[:25]):
+                r = g.get_role(c["role_id"])
+                label = (r.name if r else "cargo apagado") + (f" [{c['sigla']}]" if c["sigla"] else "")
+                opts.append(discord.SelectOption(label=label[:100], value=str(idx), default=(idx == cargo_idx)))
+            sel = discord.ui.Select(placeholder="1) Escolha o cargo", options=opts, row=0)
+            sel.callback = self.on_cargo
+            self.add_item(sel)
+            self.user_sel = discord.ui.UserSelect(placeholder="2) Escolha o membro", row=1)
+            self.user_sel.callback = self.on_member
+            self.add_item(self.user_sel)
+            go = discord.ui.Button(label="Continuar", style=discord.ButtonStyle.success, emoji="➡️", row=2)
+            go.callback = self.on_go
+            self.add_item(go)
+        back = discord.ui.Button(label="Voltar", style=discord.ButtonStyle.secondary, emoji="⬅️", row=2)
+        back.callback = self.on_back
+        self.add_item(back)
+
+    async def on_cargo(self, i: discord.Interaction):
+        idx = int(i.data["values"][0])
+        await i.response.edit_message(embed=setagem_embed(i.guild, self.org, idx, self.member_id),
+                                      view=SetagemView(i.guild, self.org, idx, self.member_id))
+
+    async def on_member(self, i: discord.Interaction):
+        mid = self.user_sel.values[0].id
+        await i.response.edit_message(embed=setagem_embed(i.guild, self.org, self.cargo_idx, mid),
+                                      view=SetagemView(i.guild, self.org, self.cargo_idx, mid))
+
+    async def on_go(self, i: discord.Interaction):
+        if self.cargo_idx is None or not self.member_id:
+            return await i.response.send_message("Escolha o cargo **e** o membro antes de continuar.", ephemeral=True)
+        if not can_manage(i.user, self.org):
+            return await i.response.send_message("Sem permissão para esta organização.", ephemeral=True)
+        u = get_user(i.guild.id, self.member_id) or {}
+        await i.response.send_modal(SetagemModal(self.org, self.cargo_idx, self.member_id,
+                                                 u.get("nome") or "", u.get("game_id") or ""))
+
+    async def on_back(self, i: discord.Interaction):
+        orgs = setable_orgs(i.user)
+        await i.response.edit_message(embed=discord.Embed(title="🎖️ Setagem", color=0x3498DB,
+                                                          description="Escolha a organização."),
+                                      view=SetagemOrgView(i.guild, orgs))
+
+
+class SetagemModal(discord.ui.Modal, title="Dados da setagem"):
+    def __init__(self, org, idx, member_id, nome="", pid=""):
+        super().__init__()
+        self.org, self.idx, self.member_id = org, idx, member_id
+        self.nome = discord.ui.TextInput(label="Nome", default=nome, max_length=30)
+        self.pid = discord.ui.TextInput(label="ID", default=pid, max_length=11)
+        self.add_item(self.nome)
+        self.add_item(self.pid)
+
+    async def on_submit(self, i: discord.Interaction):
+        g = i.guild
+        if not can_manage(i.user, self.org):
+            return await i.response.send_message("Sem permissão para esta organização.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        res = await do_setagem(g, self.org, self.idx, self.member_id, self.nome.value.strip(),
+                               self.pid.value.strip(), i.user)
+        await i.followup.send(res, ephemeral=True)
+
+
+async def do_setagem(g, org, idx, member_id, nome, pid, by):
+    n, em, tipo = org_info(g.id, org)
+    cs = STATE["cargos"].get(f"{g.id}:{org}", [])
+    if idx >= len(cs):
+        return "❌ Esse cargo não existe mais na configuração."
+    c = cs[idx]
+    role = g.get_role(c["role_id"])
+    member = await member_of(g, member_id)
+    if not role:
+        return "❌ O cargo configurado foi apagado do servidor. Atualize em /configurar."
+    if not member:
+        return "❌ Não encontrei esse membro no servidor."
+    remove = [r for r in (g.get_role(x["role_id"]) for x in cs if x["role_id"] != c["role_id"]) if r and r in member.roles]
+    cand = role_of(g, f"{org}:cargo_candidato")
+    if cand and cand in member.roles:
+        remove.append(cand)
+    try:
+        await member.add_roles(role, reason=f"Setagem por {by}")
+        if remove:
+            await member.remove_roles(*remove, reason=f"Setagem por {by}")
+    except discord.Forbidden:
+        return "❌ Não consegui alterar os cargos (o cargo do bot precisa estar acima dos cargos da setagem)."
+    nick = make_nick(tipo, c["sigla"], nome, pid)
+    aviso = ""
+    try:
+        await member.edit(nick=nick, reason=f"Setagem por {by}")
+    except discord.Forbidden:
+        aviso = "\n⚠️ Não consegui alterar o apelido (membro com cargo acima do bot, ou dono do servidor)."
+    upsert_user(g.id, member.id, nome=nome, game_id=pid)
+    log = chan_of(g, "canal_logs")
+    if log:
+        e = discord.Embed(title=f"🎖️ Setagem — {n}", color=0x3498DB)
+        e.add_field(name="Membro", value=member.mention)
+        e.add_field(name="Cargo", value=role.mention)
+        e.add_field(name="Apelido", value=f"`{nick}`")
+        e.add_field(name="Por", value=by.mention)
+        try:
+            await log.send(embed=e)
+        except discord.HTTPException:
+            pass
+    return f"✅ {member.mention} setado em **{n}** como {role.mention}.\nApelido: `{nick}`{aviso}"
+
+
+@client.tree.command(name="setagem", description="Setar um membro em uma corporação, UPA ou facção")
+@app_commands.guild_only()
+async def setagem(i: discord.Interaction):
+    orgs = setable_orgs(i.user)
+    if not orgs:
+        msg = ("Nenhuma organização configurada ainda. Use **/configurar**." if is_owner(i.user)
+               else "Você não tem permissão para usar este comando.")
+        return await i.response.send_message(msg, ephemeral=True)
+    await i.response.send_message(embed=discord.Embed(title="🎖️ Setagem", color=0x3498DB,
+                                                      description="Escolha a organização."),
+                                  view=SetagemOrgView(i.guild, orgs), ephemeral=True)
 
 
 if __name__ == "__main__":
